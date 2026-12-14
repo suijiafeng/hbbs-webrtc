@@ -1,5 +1,5 @@
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index 84c0293..3e8c066 100644
+index 84c0293..0cd5b2a 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -1,3 +1,5 @@
@@ -12,7 +12,7 @@ index 84c0293..3e8c066 100644
  type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
  type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
  enum Sink {
-+    Encrypted(TcpStreamSink, Arc<Mutex<hbb_common::tcp::Encrypt>>),
++    Encrypted(TcpStreamSink, Arc<Mutex<webrtc_signal::StreamEncrypt>>),
      TcpStream(TcpStreamSink),
      Ws(WsSink),
  }
@@ -122,15 +122,119 @@ index 84c0293..3e8c066 100644
          let mut sink;
          if ws {
              use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+@@ -1306,6 +1334,7 @@ impl RendezvousServer {
+                 }
+             }
+         }
++        webrtc_signal::remove_route(addr).await;
+         if sink.is_none() {
+             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+         }
 diff --git a/src/webrtc_signal.rs b/src/webrtc_signal.rs
 new file mode 100644
-index 0000000..bedeca1
+index 0000000..6c166b2
 --- /dev/null
 +++ b/src/webrtc_signal.rs
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,294 @@
 +use super::*;
-+use hbb_common::sodiumoxide::crypto::box_;
++use hbb_common::sodiumoxide::crypto::{
++    box_, generichash,
++    secretbox::{self, Key, Nonce},
++};
 +use hbb_common::tcp::Encrypt;
++
++const KX_VERSION_LATEST: u32 = 1;
++const KX_PARAMS_DOMAIN: &[u8] = b"rdkx-params";
++const KX_SPLIT_DOMAIN: &[u8] = b"rdkx-spl";
++const MAX_WEBRTC_OFFER_LEN: usize = 16 * 1024;
++const MAX_ROUTES_GLOBAL: usize = 1024;
++const MAX_ROUTES_PER_IP: usize = 16;
++
++pub(super) struct StreamEncrypt {
++    send_key: Key,
++    recv_key: Key,
++    send_seq: u64,
++    recv_seq: u64,
++}
++
++impl StreamEncrypt {
++    fn v0(key: Key) -> Self {
++        Self {
++            send_key: key.clone(),
++            recv_key: key,
++            send_seq: 0,
++            recv_seq: 0,
++        }
++    }
++
++    fn derive_split_key(
++        shared: &Key,
++        dir_byte: u8,
++        advertised: u32,
++        picked: u32,
++        initiator_pk: &[u8],
++        responder_pk: &[u8],
++    ) -> ResultType<Key> {
++        let mut state = generichash::State::new(secretbox::KEYBYTES, Some(&shared.0))
++            .map_err(|_| hbb_common::anyhow::anyhow!("Failed to initialize BLAKE2b"))?;
++        state.update(KX_SPLIT_DOMAIN);
++        state.update(&[dir_byte]);
++        state.update(&advertised.to_le_bytes());
++        state.update(&picked.to_le_bytes());
++        state.update(initiator_pk);
++        state.update(responder_pk);
++        let digest = state
++            .finalize()
++            .map_err(|_| hbb_common::anyhow::anyhow!("Failed to finalize BLAKE2b"))?;
++        let mut key = [0u8; secretbox::KEYBYTES];
++        key.copy_from_slice(digest.as_ref());
++        Ok(Key(key))
++    }
++
++    fn v1(
++        shared: Key,
++        advertised: u32,
++        picked: u32,
++        initiator_pk: &[u8],
++        responder_pk: &[u8],
++    ) -> ResultType<Self> {
++        let recv_key =
++            Self::derive_split_key(&shared, 1, advertised, picked, initiator_pk, responder_pk)?;
++        let send_key =
++            Self::derive_split_key(&shared, 2, advertised, picked, initiator_pk, responder_pk)?;
++        Ok(Self {
++            send_key,
++            recv_key,
++            send_seq: 0,
++            recv_seq: 0,
++        })
++    }
++
++    fn nonce(seq: u64) -> Nonce {
++        let mut nonce = Nonce([0u8; secretbox::NONCEBYTES]);
++        nonce.0[..std::mem::size_of_val(&seq)].copy_from_slice(&seq.to_le_bytes());
++        nonce
++    }
++
++    pub(super) fn enc(&mut self, data: &[u8]) -> Vec<u8> {
++        self.send_seq += 1;
++        let nonce = Self::nonce(self.send_seq);
++        secretbox::seal(data, &nonce, &self.send_key)
++    }
++
++    pub(super) fn dec(&mut self, bytes: &mut BytesMut) -> ResultType<()> {
++        if bytes.len() <= 1 {
++            return Ok(());
++        }
++        self.recv_seq += 1;
++        let nonce = Self::nonce(self.recv_seq);
++        let plain = secretbox::open(bytes, &nonce, &self.recv_key)
++            .map_err(|_| hbb_common::anyhow::anyhow!("decryption error"))?;
++        bytes.clear();
++        bytes.extend_from_slice(&plain);
++        Ok(())
++    }
++}
 +
 +struct Route {
 +    started: Instant,
@@ -147,8 +251,12 @@ index 0000000..bedeca1
 +    std::env::var("ENABLE_WEBRTC").map(|v| v == "Y").unwrap_or(false)
 +}
 +
++pub(super) async fn remove_route(addr: SocketAddr) {
++    ROUTES.lock().await.remove(&try_into_v4(addr));
++}
++
 +fn offer_key(endpoint: &str) -> ResultType<String> {
-+    if endpoint.len() > 4096 { bail!("WebRTC offer too large"); }
++    if endpoint.len() > MAX_WEBRTC_OFFER_LEN { bail!("WebRTC offer too large"); }
 +    let encoded = endpoint.strip_prefix("webrtc://").ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid WebRTC offer"))?;
 +    let value: serde_json::Value = serde_json::from_slice(&base64::decode(encoded)?)?;
 +    if value["type"] != "offer" { bail!("Expected WebRTC offer"); }
@@ -202,7 +310,9 @@ index 0000000..bedeca1
 +            if route.peer_id != ph.id || route.session_key != session_key { bail!("WebRTC session changed"); }
 +            return Ok(true);
 +        }
-+        if routes.len() >= 1024 { bail!("Too many pending WebRTC sessions"); }
++        if routes.len() >= MAX_ROUTES_GLOBAL { bail!("Too many pending WebRTC sessions"); }
++        let per_ip = routes.keys().filter(|existing| existing.ip() == controller.ip()).count();
++        if per_ip >= MAX_ROUTES_PER_IP { bail!("Too many pending WebRTC sessions from this IP"); }
 +        let sink = self.tcp_punch.lock().await.remove(&controller).ok_or_else(|| hbb_common::anyhow::anyhow!("Missing WebRTC controller connection"))?;
 +        routes.insert(controller, Route {
 +            started: Instant::now(), peer, peer_id: ph.id.clone(), session_key,
@@ -266,9 +376,23 @@ index 0000000..bedeca1
 +        framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
 +        let (pk, sk) = box_::gen_keypair();
 +        let signing = self.inner.sk.as_ref().ok_or_else(|| hbb_common::anyhow::anyhow!("WebRTC requires the hbbs signing key"))?;
++        let kx_params = KxParams {
++            pk: pk.0.to_vec().into(),
++            version: KX_VERSION_LATEST,
++            ..Default::default()
++        }
++        .write_to_bytes()?;
++        let mut params_payload = Vec::with_capacity(KX_PARAMS_DOMAIN.len() + kx_params.len());
++        params_payload.extend_from_slice(KX_PARAMS_DOMAIN);
++        params_payload.extend_from_slice(&kx_params);
 +        let mut hello = RendezvousMessage::new();
-+        // Version zero uses the existing NaCl stream cipher, compatible with old and new clients.
-+        hello.set_key_exchange(KeyExchange { keys: vec![sign::sign(&pk.0, signing).into()], ..Default::default() });
++        // Advertise kx_version=1 with signed_params; v0 clients ignore unknown fields and negotiate version=0.
++        hello.set_key_exchange(KeyExchange {
++            keys: vec![sign::sign(&pk.0, signing).into()],
++            version: KX_VERSION_LATEST,
++            signed_params: sign::sign(&params_payload, signing).into(),
++            ..Default::default()
++        });
 +        timeout(5000, framed.send(Bytes::from(hello.write_to_bytes()?))).await??;
 +        let first = timeout(10_000, framed.next()).await?.ok_or_else(|| hbb_common::anyhow::anyhow!("Connection closed during key exchange"))??;
 +        let first_message = RendezvousMessage::parse_from_bytes(&first)?;
@@ -276,7 +400,13 @@ index 0000000..bedeca1
 +        let mut initial = Some(first);
 +        if let Some(rendezvous_message::Union::KeyExchange(exchange)) = first_message.union {
 +            if exchange.keys.len() != 2 { bail!("Invalid key exchange"); }
-+            cipher = Some(Arc::new(Mutex::new(Encrypt::new(Encrypt::decode(&exchange.keys[1], &exchange.keys[0], &sk)?))));
++            let shared = Encrypt::decode(&exchange.keys[1], &exchange.keys[0], &sk)?;
++            let stream_cipher = match exchange.version {
++                0 => StreamEncrypt::v0(shared),
++                1 => StreamEncrypt::v1(shared, KX_VERSION_LATEST, 1, &exchange.keys[0], &pk.0)?,
++                version => bail!("Unsupported key exchange version: {}", version),
++            };
++            cipher = Some(Arc::new(Mutex::new(stream_cipher)));
 +            initial = None;
 +        }
 +        let (outgoing, mut incoming) = framed.split();
@@ -295,7 +425,7 @@ index 0000000..bedeca1
 +            }
 +            Ok::<(), hbb_common::anyhow::Error>(())
 +        }.await;
-+        ROUTES.lock().await.remove(&try_into_v4(addr));
++        remove_route(addr).await;
 +        self.tcp_punch.lock().await.remove(&try_into_v4(addr));
 +        result
 +    }
