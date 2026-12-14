@@ -175,17 +175,17 @@ index 0000000..6c166b2
 +        initiator_pk: &[u8],
 +        responder_pk: &[u8],
 +    ) -> ResultType<Key> {
-+        let mut state = generichash::State::new(secretbox::KEYBYTES, Some(&shared.0))
-+            .map_err(|_| hbb_common::anyhow::anyhow!("Failed to initialize BLAKE2b"))?;
-+        state.update(KX_SPLIT_DOMAIN);
-+        state.update(&[dir_byte]);
-+        state.update(&advertised.to_le_bytes());
-+        state.update(&picked.to_le_bytes());
-+        state.update(initiator_pk);
-+        state.update(responder_pk);
-+        let digest = state
-+            .finalize()
-+            .map_err(|_| hbb_common::anyhow::anyhow!("Failed to finalize BLAKE2b"))?;
++        let mut input = Vec::with_capacity(
++            KX_SPLIT_DOMAIN.len() + 1 + 8 + initiator_pk.len() + responder_pk.len(),
++        );
++        input.extend_from_slice(KX_SPLIT_DOMAIN);
++        input.push(dir_byte);
++        input.extend_from_slice(&advertised.to_le_bytes());
++        input.extend_from_slice(&picked.to_le_bytes());
++        input.extend_from_slice(initiator_pk);
++        input.extend_from_slice(responder_pk);
++        let digest = generichash::hash(&input, Some(secretbox::KEYBYTES), Some(&shared.0))
++            .map_err(|_| hbb_common::anyhow::anyhow!("Failed to derive split key"))?;
 +        let mut key = [0u8; secretbox::KEYBYTES];
 +        key.copy_from_slice(digest.as_ref());
 +        Ok(Key(key))
