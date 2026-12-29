@@ -8,7 +8,7 @@ FROM rust:${RUST_VERSION}-alpine AS patched
 RUN apk add --no-cache git build-base perl openssl-dev openssl-libs-static pkgconfig
 
 # Patch base. Change both together only after re-validating the patches.
-ARG RUSTDESK_SERVER_REF=680b60395ecf99a76f74a1d934e453bb6e5e0aa2
+ARG RUSTDESK_SERVER_REF=27dc6db47ff64aa03e8cfafdefcae7bb5ecd2441
 ARG HBB_COMMON_REF=69cea8dafee147848ae88702029f4bf7df7224c3
 
 WORKDIR /src
@@ -35,7 +35,7 @@ FROM patched AS test
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \
-    CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --lib
+    CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --lib --bin hbbr
 
 FROM patched AS build
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

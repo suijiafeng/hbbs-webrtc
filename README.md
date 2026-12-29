@@ -2,13 +2,24 @@
 
 在官方开源 [rustdesk-server](https://github.com/rustdesk/rustdesk-server) 的 `hbbs` 上添加 WebRTC 和原生 UDP 打洞信令后构建的 Docker 镜像，供 [rustdesk-web-client](https://github.com/suijiafeng/rustdesk-web-client) 的浏览器和网关使用。
 
-- 补丁来源：`rustdesk-web-client/server-patches/hbbs`
-- 补丁基于的源码版本：rustdesk-server `680b603`（1.1.17），hbb_common `69cea8d`
+- 构建使用本仓库 [patches](patches) 中的补丁。
+- 上游基线为 [rustdesk-server `27dc6db`](https://github.com/rustdesk/rustdesk-server/tree/27dc6db47ff64aa03e8cfafdefcae7bb5ecd2441)（1.1.17）和 hbb_common `69cea8d`。
 - `hbbr` 未做修改，镜像里一起提供，方便整套替换
 - 镜像目录结构与官方 `rustdesk/rustdesk-server` 镜像相同（程序在 `/usr/bin`，数据在 `/root`），可以直接替换
 - 支持 `linux/amd64`、`linux/arm64`
 
 > 这不是 RustDesk 官方镜像。WebRTC 与原生 UDP 打洞分别由 `ENABLE_WEBRTC=Y` 和 `ENABLE_UDP_PUNCH=Y` 启用，两个开关相互独立，默认均关闭。
+
+## 本次上游更新
+
+从 `680b603` 升级到 `27dc6db`，包含 [4 个上游提交](https://github.com/rustdesk/rustdesk-server/compare/680b60395ecf99a76f74a1d934e453bb6e5e0aa2...27dc6db47ff64aa03e8cfafdefcae7bb5ecd2441)。现有 WebRTC、UDP 打洞补丁和各自的启用方式保持不变。
+
+- WebSocket 端口支持配置可信反向代理和客户端 IP 请求头。
+- 开源版 hbbs 转发中继请求时会移除控制端提供的令牌、控制权限和审计上下文。
+- hbbs 会跳过超出单个 UDP 数据报容量的转发消息，继续处理后续消息。
+- 上游更新了 rustls 0.23 系列至 0.23.48，并改用 crates.io 的 reqwest 0.12.28。
+
+上游版本号仍为 `1.1.17`。使用同名镜像升级时请重新拉取并创建容器。要固定构建，可使用 `1.1.17-<本仓库提交的前七位>` 标签。
 
 ## 使用
 
@@ -51,6 +62,16 @@ WebRTC 要正常工作，还需要：
 2. 被控端使用 RustDesk 1.5.3 或更新版本；
 3. `./data` 目录下有 hbbs 的密钥 `id_ed25519`（正常部署都有）。没有密钥时补丁不会启用。
 
+## 可选的 WebSocket 反向代理
+
+以下配置只影响 hbbs 的 WebSocket 端口（默认 21118）和 hbbr 的 WebSocket 端口（默认 21119）。按各自前面的代理设置两个服务。普通 TCP、UDP 打洞和浏览器到 Web 网关的代理配置保持不变。
+
+- `TRUSTED_PROXY_CIDRS` 指定允许提供客户端地址的代理 IP 或网段，多个值用逗号分隔。默认 `local` 包含回环、私网、链路本地和共享地址。建议只列出服务实际看到的代理地址。
+- `IP_HEADER` 留空时优先读取 `X-Real-IP`，缺少该头时读取 `X-Forwarded-For`。可指定唯一的请求头名。对多级代理列表，从右向左选择第一个非可信代理地址。无需读取转发头时设为 `none`。
+- 如代理只设置 `X-Forwarded-For`，请设置 `IP_HEADER=X-Forwarded-For`。确保代理按真实来源设置请求头，并限制代理后端端口的访问。无效的请求头名称或网段会阻止对应服务启动。
+
+可在 [Compose 示例](docker-compose.example.yml) 中按需启用注释项。请把示例地址替换为实际代理地址。详见[上游环境变量说明](https://github.com/rustdesk/rustdesk-server/blob/27dc6db47ff64aa03e8cfafdefcae7bb5ecd2441/docs/environment-variables.md)。
+
 ## 可选的原生 UDP 打洞
 
 此功能用于 Web 网关和被控端之间的 IPv4 桌面连接。打洞成功后，两端通过 KCP 传输 RustDesk 数据，画面无需经过 hbbr。浏览器到网关的 WebSocket 或 WebRTC 保持原样。
@@ -70,14 +91,14 @@ hbbs 只向 UDP 探测的来源返回映射端口。网关须在 15 秒内通过
 
 ## 测试与本地构建
 
-CI 先在固定版本的源码上运行 Rust 库测试。通过后，分别构建 amd64 和 arm64 镜像。拉取请求只做测试和构建。如果推送到 `main` 时最后一条提交说明包含 `[no-publish]`，工作流也会跳过镜像仓库登录和发布。其他触发构建的 `main` 推送和手动运行保留发布流程。
+CI 先在固定版本的源码上运行 hbbs 库和 hbbr 中继测试。通过后，分别构建 amd64 和 arm64 镜像。拉取请求只做测试和构建。如果推送到 `main` 时最后一条提交说明包含 `[no-publish]`，工作流也会跳过镜像仓库登录和发布。其他触发构建的 `main` 推送和手动运行保留发布流程。
 
 ```sh
 docker build --target test .
 docker build -t hbbs-webrtc:local .
 ```
 
-在固定版本的 rustdesk-server 源码树中，按 Dockerfile 顺序应用 WebRTC 和 UDP 补丁后，运行 `cargo test --locked --lib` 可检查独立开关、映射时效、容量回收、限流、回包校验和旧线路回归。
+在固定版本的 rustdesk-server 源码树中，按 Dockerfile 顺序应用 WebRTC 和 UDP 补丁后，运行 `cargo test --locked --lib --bin hbbr` 可检查代理来源、中继权限、UDP 转发大小、独立开关、映射时效、容量回收、限流、回包校验和旧线路回归。
 
 ## 升级上游版本
 
