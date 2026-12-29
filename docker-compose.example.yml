@@ -7,6 +7,8 @@ services:
     command: hbbs -r rustdesk.example.com:21117
     environment:
       - ENABLE_WEBRTC=Y
+      # Optional native UDP punch for compatible gateways (off by default).
+      # - ENABLE_UDP_PUNCH=Y
     volumes:
       - ./data:/root
     ports:

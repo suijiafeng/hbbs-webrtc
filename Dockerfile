@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
-# Patched hbbs (WebRTC signaling) + stock hbbr, laid out exactly like the official
+# Patched hbbs (WebRTC and native UDP signaling) + stock hbbr, laid out exactly like the official
 # rustdesk/rustdesk-server image: binaries in /usr/bin, data in /root.
 
 ARG RUST_VERSION=1
-FROM rust:${RUST_VERSION}-alpine AS build
+FROM rust:${RUST_VERSION}-alpine AS patched
 
 RUN apk add --no-cache git build-base perl openssl-dev openssl-libs-static pkgconfig
 
@@ -21,13 +21,23 @@ COPY patches/ /patches/
 RUN git apply --check /patches/hbbs-webrtc.patch \
  && git -C libs/hbb_common apply --check /patches/hbb-common-webrtc.patch \
  && git apply /patches/hbbs-webrtc.patch \
- && git -C libs/hbb_common apply /patches/hbb-common-webrtc.patch
+ && git -C libs/hbb_common apply /patches/hbb-common-webrtc.patch \
+ && git apply --check /patches/udp-punch.patch \
+ && git apply /patches/udp-punch.patch
 
 ENV OPENSSL_STATIC=1 \
     OPENSSL_LIB_DIR=/usr/lib \
     OPENSSL_INCLUDE_DIR=/usr/include \
     CARGO_NET_GIT_FETCH_WITH_CLI=true
 
+# CI checks the same pinned source and patches before either release build.
+FROM patched AS test
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --lib
+
+FROM patched AS build
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \

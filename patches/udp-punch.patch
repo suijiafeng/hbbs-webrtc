@@ -1,0 +1,549 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1,5 +1,7 @@
+ #[path = "webrtc_signal.rs"]
+ mod webrtc_signal;
++#[path = "udp_punch.rs"]
++mod udp_punch;
+ use crate::common::*;
+ use crate::peer::*;
+ use hbb_common::{
+@@ -143,7 +145,7 @@
+
+ #[derive(Clone)]
+ pub struct RendezvousServer {
+-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
++    tcp_punch: Arc<Mutex<udp_punch::PunchSinks>>,
+     pm: PeerMap,
+     tx: Sender,
+     relay_servers: Arc<RelayServers>,
+@@ -198,7 +200,7 @@
+             )
+         };
+         let mut rs = Self {
+-            tcp_punch: Arc::new(Mutex::new(HashMap::new())),
++            tcp_punch: Default::default(),
+             pm,
+             tx: tx.clone(),
+             relay_servers: Default::default(),
+@@ -520,8 +522,12 @@
+                     // UDP PunchHoleRequest is intentionally unsupported.
+                     // The supported client path sends PunchHoleRequest over TCP/WS.
+                 }
+-                Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+-                    // UDP PunchHoleSent is intentionally unsupported to avoid UDP reflection/amplification
++                Some(rendezvous_message::Union::TestNatRequest(_)) if udp_punch::enabled() => {
++                    allow_err!(self.handle_udp_nat_test(addr, socket).await);
++                }
++                Some(rendezvous_message::Union::PunchHoleSent(phs))
++                    if udp_punch::enabled() && bytes.len() <= 2048 => {
++                    self.handle_udp_hole_sent(phs, addr).await;
+                 }
+                 Some(rendezvous_message::Union::LocalAddr(la)) => {
+                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
+@@ -585,6 +591,8 @@
+                     // there maybe several attempt, so sink can be none
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
++                    } else if udp_punch::enabled() {
++                        self.tcp_punch.lock().await.clear_pending(&try_into_v4(addr));
+                     }
+                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
+                     return true;
+@@ -600,6 +608,8 @@
+                     // there maybe several attempt, so sink can be none
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
++                    } else if udp_punch::enabled() {
++                        self.tcp_punch.lock().await.clear_pending(&try_into_v4(addr));
+                     }
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let mut msg_out = RendezvousMessage::new();
+@@ -844,7 +854,13 @@
+                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
+             }
+             let webrtc = self.prepare_webrtc(&ph, addr, peer_addr).await?;
+-            let same_intranet: bool = !webrtc && !ws
++            let socket_addr = Bytes::from(AddrMangle::encode(addr));
++            let udp_port = if udp_punch::enabled() && !ws && !webrtc && ph.udp_port > 0 {
++                self.tcp_punch.lock().await.prepare(&ph, addr, peer_addr, &socket_addr)
++            } else {
++                0
++            };
++            let same_intranet: bool = udp_port == 0 && !webrtc && !ws
+                 && (peer_is_lan && is_lan || {
+                     match (peer_addr, addr) {
+                         (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
+@@ -852,7 +868,6 @@
+                         _ => false,
+                     }
+                 });
+-            let socket_addr = AddrMangle::encode(addr).into();
+             if same_intranet {
+                 log::debug!(
+                     "Fetch local addr {:?} {:?} request from {:?}",
+@@ -873,6 +888,7 @@
+                     addr
+                 );
+                 msg_out.set_punch_hole(PunchHole {
++                    udp_port,
+                     webrtc_sdp_offer: if webrtc { ph.webrtc_sdp_offer.clone() } else { String::new() },
+                     socket_addr,
+                     nat_type: ph.nat_type,
+diff --git a/src/udp_punch.rs b/src/udp_punch.rs
+new file mode 100644
+--- /dev/null
++++ b/src/udp_punch.rs
+@@ -0,0 +1,451 @@
++use super::*;
++
++static ENABLED: Lazy<bool> = Lazy::new(|| std::env::var("ENABLE_UDP_PUNCH").as_deref() == Ok("Y"));
++const TTL: Duration = Duration::from_secs(15);
++const MAX_ENDPOINTS: usize = 4096;
++const MAX_PROBES_PER_SECOND: usize = 1024;
++const MAX_PROBES_PER_IP: usize = 48;
++
++pub(super) fn enabled() -> bool {
++    *ENABLED
++}
++
++#[derive(Default)]
++struct Probes {
++    observed: HashMap<SocketAddr, Instant>,
++    interval: Option<Instant>,
++    per_ip: HashMap<IpAddr, usize>,
++    total: usize,
++}
++
++impl Probes {
++    fn record(&mut self, source: SocketAddr, now: Instant) -> bool {
++        // A stock controller sends an empty TestNatRequest, twice. Bound the
++        // tiny port-only responses globally and per source, including retries.
++        if !source.is_ipv4() || source.port() < 1024 {
++            return false;
++        }
++        if self
++            .interval
++            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(1))
++        {
++            self.interval = Some(now);
++            self.per_ip.clear();
++            self.total = 0;
++            self.observed.retain(|_, t| now.duration_since(*t) < TTL);
++        }
++        if self.total >= MAX_PROBES_PER_SECOND
++            || (self.observed.len() >= MAX_ENDPOINTS && !self.observed.contains_key(&source))
++        {
++            return false;
++        }
++        let count = self.per_ip.entry(source.ip()).or_default();
++        if *count >= MAX_PROBES_PER_IP {
++            return false;
++        }
++        *count += 1;
++        self.total += 1;
++        self.observed.insert(source, now);
++        true
++    }
++
++    fn observed_port(
++        &self,
++        ph: &PunchHoleRequest,
++        controller: SocketAddr,
++        now: Instant,
++    ) -> Option<u16> {
++        if ph.force_relay
++            || !matches!(
++                ph.nat_type.enum_value(),
++                Ok(NatType::UNKNOWN_NAT | NatType::ASYMMETRIC)
++            )
++            || !ph.webrtc_sdp_offer.is_empty()
++            || ph.conn_type.enum_value() != Ok(ConnType::DEFAULT_CONN)
++        {
++            return None;
++        }
++        let port = u16::try_from(ph.udp_port).ok()?;
++        let endpoint = SocketAddr::new(controller.ip(), port);
++        let seen = self.observed.get(&endpoint)?;
++        (now.duration_since(*seen) < TTL).then_some(port)
++    }
++}
++
++struct Pending {
++    controller: SocketAddr,
++    peer_ip: IpAddr,
++    peer_id: String,
++    issued: Instant,
++}
++
++impl Pending {
++    fn matches(&self, source: SocketAddr, reply: &PunchHoleSent, now: Instant) -> bool {
++        source.ip() == self.peer_ip
++            && source.port() >= 1024
++            && self.peer_id == reply.id
++            && now.duration_since(self.issued) < TTL
++            && reply.webrtc_sdp_answer.is_empty()
++    }
++}
++
++// Keep a pending UDP punch tied to its live TCP response sink. The host
++// echoes the original socket_addr bytes from PunchHole, using a NEW UDP port.
++// Never decode an unsolicited UDP address or send a response to it.
++#[derive(Default)]
++pub(super) struct PunchSinks {
++    sinks: HashMap<SocketAddr, (Sink, Option<Bytes>)>,
++    pending: HashMap<Bytes, Pending>,
++    probes: Probes,
++}
++
++impl PunchSinks {
++    pub(super) fn insert(&mut self, addr: SocketAddr, sink: Sink) {
++        self.remove(&addr);
++        self.sinks.insert(addr, (sink, None));
++    }
++
++    pub(super) fn clear_pending(&mut self, addr: &SocketAddr) {
++        if let Some((_, token)) = self.sinks.get_mut(addr) {
++            if let Some(token) = token.take() {
++                self.pending.remove(&token);
++            }
++        }
++    }
++
++    pub(super) fn remove(&mut self, addr: &SocketAddr) -> Option<Sink> {
++        self.clear_pending(addr);
++        self.sinks.remove(addr).map(|(sink, _)| sink)
++    }
++
++    pub(super) fn prepare(
++        &mut self,
++        ph: &PunchHoleRequest,
++        addr: SocketAddr,
++        peer: SocketAddr,
++        token: &Bytes,
++    ) -> i32 {
++        let controller = try_into_v4(addr);
++        let peer_ip = try_into_v4(peer).ip();
++        if !peer_ip.is_ipv4() {
++            return 0;
++        }
++        let now = Instant::now();
++        let Some(port) = self.probes.observed_port(ph, controller, now) else {
++            return 0;
++        };
++        if self.pending.len() >= MAX_ENDPOINTS {
++            self.pending
++                .retain(|_, p| now.duration_since(p.issued) < TTL);
++            if self.pending.len() >= MAX_ENDPOINTS {
++                return 0;
++            }
++        }
++        let Some((sink, key)) = self.sinks.get_mut(&controller) else {
++            return 0;
++        };
++        if matches!(sink, Sink::Ws(_)) {
++            return 0;
++        }
++        *key = Some(token.clone());
++        self.pending.insert(
++            token.clone(),
++            Pending {
++                controller,
++                peer_ip,
++                peer_id: ph.id.clone(),
++                issued: now,
++            },
++        );
++        i32::from(port)
++    }
++
++    fn take_reply(&mut self, source: SocketAddr, reply: &PunchHoleSent) -> Option<Sink> {
++        let pending = self.pending.get(&reply.socket_addr)?;
++        if !pending.matches(try_into_v4(source), reply, Instant::now()) {
++            return None;
++        }
++        let controller = pending.controller;
++        if self.sinks.get(&controller)?.1.as_ref() != Some(&reply.socket_addr) {
++            return None;
++        }
++        self.remove(&controller)
++    }
++}
++
++impl RendezvousServer {
++    pub(super) async fn handle_udp_nat_test(
++        &self,
++        addr: SocketAddr,
++        socket: &mut FramedSocket,
++    ) -> ResultType<()> {
++        let allowed = self
++            .tcp_punch
++            .lock()
++            .await
++            .probes
++            .record(try_into_v4(addr), Instant::now());
++        if allowed {
++            let mut msg = RendezvousMessage::new();
++            msg.set_test_nat_response(TestNatResponse {
++                port: i32::from(addr.port()),
++                ..Default::default()
++            });
++            socket.send(&msg, addr).await?;
++        }
++        Ok(())
++    }
++
++    pub(super) async fn handle_udp_hole_sent(&mut self, phs: PunchHoleSent, addr: SocketAddr) {
++        let Some(sink) = self.tcp_punch.lock().await.take_reply(addr, &phs) else {
++            return;
++        };
++        let mut server = self.clone();
++        tokio::spawn(async move {
++            let mut reply = PunchHoleResponse {
++                socket_addr: AddrMangle::encode(addr).into(),
++                pk: server.get_pk(&phs.version, phs.id).await,
++                relay_server: phs.relay_server,
++                is_udp: true,
++                ..Default::default()
++            };
++            if let Ok(nat) = phs.nat_type.enum_value() {
++                reply.set_nat_type(nat);
++            }
++            let mut msg = RendezvousMessage::new();
++            msg.set_punch_hole_response(reply);
++            let mut sink = Some(sink);
++            if timeout(5_000, Self::send_to_sink(&mut sink, msg))
++                .await
++                .is_err()
++            {
++                log::debug!("Timed out writing UDP punch result to controller");
++            }
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn endpoint(last: u8, port: u16) -> SocketAddr {
++        SocketAddr::from(([192, 0, 2, last], port))
++    }
++
++    #[test]
++    fn udp_and_webrtc_are_independent_opt_ins() {
++        // Both feature switches live in the process environment and the UDP
++        // switch is cached. Exercise fresh processes without mutating other tests.
++        const CHILD: &str = "HBBS_TEST_FEATURES";
++        if let Ok(expected) = std::env::var(CHILD) {
++            assert_eq!(enabled(), expected.contains("udp"));
++            assert_eq!(webrtc_signal::enabled(), expected.contains("rtc"));
++            println!("feature-check-complete");
++            return;
++        }
++        for (udp, rtc, expected) in [
++            (None, None, ""),
++            (Some("Y"), None, "udp"),
++            (None, Some("Y"), "rtc"),
++            (Some("Y"), Some("Y"), "udp+rtc"),
++            (Some("N"), Some("Y"), "rtc"),
++            (Some("true"), Some("N"), ""),
++        ] {
++            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
++            command
++                .args([
++                    "--exact",
++                    "rendezvous_server::udp_punch::tests::udp_and_webrtc_are_independent_opt_ins",
++                    "--nocapture",
++                ])
++                .env(CHILD, expected)
++                .env_remove("ENABLE_UDP_PUNCH")
++                .env_remove("ENABLE_WEBRTC");
++            if let Some(value) = udp {
++                command.env("ENABLE_UDP_PUNCH", value);
++            }
++            if let Some(value) = rtc {
++                command.env("ENABLE_WEBRTC", value);
++            }
++            let output = command.output().unwrap();
++            assert!(
++                output.status.success()
++                    && String::from_utf8_lossy(&output.stdout).contains("feature-check-complete"),
++                "UDP={udp:?} WebRTC={rtc:?}: {output:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn mapping_limit_allows_renewal_and_recovers_on_expiry() {
++        let mut probes = Probes::default();
++        let start = Instant::now();
++        for i in 0..MAX_ENDPOINTS {
++            let t = start + Duration::from_secs((i / MAX_PROBES_PER_SECOND) as u64);
++            let source = endpoint((1 + i % 64) as u8, 5000 + i as u16);
++            assert!(probes.record(source, t));
++        }
++        let full = start + Duration::from_secs(4);
++        let first = endpoint(1, 5000);
++        let extra = endpoint(100, 60000);
++        assert!(!probes.record(extra, full));
++        assert!(probes.record(first, full));
++        assert_eq!(probes.observed.len(), MAX_ENDPOINTS);
++        assert!(probes.record(extra, start + TTL));
++        assert!(probes.observed.contains_key(&first));
++        assert!(!probes.observed.contains_key(&endpoint(2, 5001)));
++        assert!(probes.observed.len() < MAX_ENDPOINTS);
++    }
++
++    #[test]
++    fn limit_udp_nat_responses_per_ip_and_globally() {
++        let mut probes = Probes::default();
++        let t = Instant::now();
++        assert!(!probes.record(endpoint(1, 53), t));
++        assert!(!probes.record(SocketAddr::from((Ipv6Addr::LOCALHOST, 5000)), t));
++        for n in 0..MAX_PROBES_PER_IP {
++            assert!(probes.record(endpoint(1, 5000 + n as u16), t));
++        }
++        assert!(!probes.record(endpoint(1, 7000), t));
++        assert!(probes.record(endpoint(2, 7000), t));
++        probes.total = MAX_PROBES_PER_SECOND;
++        assert!(!probes.record(endpoint(3, 7000), t));
++        assert!(probes.record(endpoint(1, 7000), t + Duration::from_secs(1)));
++        assert!(probes.record(endpoint(4, 7000), t + TTL * 2));
++        assert_eq!(probes.observed.len(), 1);
++    }
++
++    #[test]
++    fn require_a_recent_mapping_for_the_same_controller() {
++        let mut probes = Probes::default();
++        let t = Instant::now();
++        let tcp = endpoint(1, 55001);
++        let udp = endpoint(1, 55002);
++        let mut ph = PunchHoleRequest {
++            udp_port: i32::from(udp.port()),
++            ..Default::default()
++        };
++        assert_eq!(probes.observed_port(&ph, tcp, t), None);
++        assert!(probes.record(udp, t));
++        assert_eq!(probes.observed_port(&ph, tcp, t), Some(udp.port()));
++        assert_eq!(probes.observed_port(&ph, endpoint(2, 55001), t), None);
++        assert_eq!(probes.observed_port(&ph, tcp, t + TTL), None);
++        for invalid in [-1, 0, 55003, 65536 + i32::from(udp.port())] {
++            ph.udp_port = invalid;
++            assert_eq!(probes.observed_port(&ph, tcp, t), None);
++        }
++        ph.udp_port = i32::from(udp.port());
++        ph.force_relay = true;
++        assert_eq!(probes.observed_port(&ph, tcp, t), None);
++        ph.force_relay = false;
++        ph.nat_type = NatType::SYMMETRIC.into();
++        assert_eq!(probes.observed_port(&ph, tcp, t), None);
++        ph.nat_type = NatType::ASYMMETRIC.into();
++        ph.conn_type = ConnType::FILE_TRANSFER.into();
++        assert_eq!(probes.observed_port(&ph, tcp, t), None);
++        ph.conn_type = ConnType::DEFAULT_CONN.into();
++        ph.webrtc_sdp_offer = "webrtc://offer".to_owned();
++        assert_eq!(probes.observed_port(&ph, tcp, t), None);
++    }
++
++    async fn tcp_sink() -> (TcpStream, Sink) {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let client = TcpStream::connect(listener.local_addr().unwrap())
++            .await
++            .unwrap();
++        let stream = listener.accept().await.unwrap().0;
++        let writer = Framed::new(stream, BytesCodec::new()).split().0;
++        (client, Sink::TcpStream(writer))
++    }
++
++    #[tokio::test]
++    async fn pending_limit_preserves_tcp_and_reclaims_expired_entries() {
++        let mut routes = PunchSinks::default();
++        let controller = endpoint(1, 44000);
++        let registered = endpoint(2, 44001);
++        let (_client, sink) = tcp_sink().await;
++        let request = PunchHoleRequest {
++            id: "12345678".into(),
++            udp_port: 44003,
++            ..Default::default()
++        };
++        let token = Bytes::from_static(b"current");
++        let now = Instant::now();
++        routes.insert(controller, sink);
++        assert!(routes.probes.record(endpoint(1, 44003), now));
++        for i in 0..MAX_ENDPOINTS {
++            routes.pending.insert(
++                Bytes::copy_from_slice(&i.to_be_bytes()),
++                Pending {
++                    controller: endpoint(3, 5000 + i as u16),
++                    peer_ip: registered.ip(),
++                    peer_id: request.id.clone(),
++                    issued: now,
++                },
++            );
++        }
++        assert_eq!(routes.prepare(&request, controller, registered, &token), 0);
++        assert!(routes.sinks.get(&controller).unwrap().1.is_none());
++        routes.pending.values_mut().next().unwrap().issued -= TTL;
++        assert_eq!(
++            routes.prepare(&request, controller, registered, &token),
++            44003
++        );
++        assert_eq!(routes.pending.len(), MAX_ENDPOINTS);
++        assert!(routes.pending.contains_key(&token));
++    }
++
++    #[tokio::test]
++    async fn udp_reply_needs_the_live_sink_exact_token_peer_ip_and_id() {
++        let mut routes = PunchSinks::default();
++        let controller = endpoint(1, 44000);
++        let registered = endpoint(2, 44001);
++        let source = endpoint(2, 44002);
++        let (_client, sink) = tcp_sink().await;
++        let request = PunchHoleRequest {
++            id: "12345678".into(),
++            udp_port: 44003,
++            ..Default::default()
++        };
++        let token = Bytes::from(AddrMangle::encode(controller));
++        routes.insert(controller, sink);
++        assert!(routes.probes.record(endpoint(1, 44003), Instant::now()));
++        assert_eq!(
++            routes.prepare(&request, controller, registered, &token),
++            44003
++        );
++        let mut reply = PunchHoleSent {
++            id: request.id.clone(),
++            socket_addr: Bytes::from_static(b"invalid"),
++            ..Default::default()
++        };
++        assert!(routes.take_reply(source, &reply).is_none());
++        reply.socket_addr = token.clone();
++        assert!(routes.take_reply(endpoint(3, 44002), &reply).is_none());
++        assert!(routes.take_reply(endpoint(2, 53), &reply).is_none());
++        reply.webrtc_sdp_answer = "webrtc://answer".into();
++        assert!(routes.take_reply(source, &reply).is_none());
++        reply.webrtc_sdp_answer.clear();
++        reply.id = "other".into();
++        assert!(routes.take_reply(source, &reply).is_none());
++        reply.id = request.id.clone();
++        routes.pending.get_mut(&token).unwrap().issued -= TTL;
++        assert!(routes.take_reply(source, &reply).is_none());
++        routes.clear_pending(&controller);
++        assert_eq!(
++            routes.prepare(&request, controller, registered, &token),
++            44003
++        );
++        let sink = routes.take_reply(source, &reply).unwrap();
++        assert!(routes.take_reply(source, &reply).is_none());
++        routes.insert(controller, sink);
++        assert_eq!(
++            routes.prepare(&request, controller, registered, &token),
++            44003
++        );
++        routes.remove(&controller);
++        assert!(routes.pending.is_empty());
++        assert!(routes.take_reply(source, &reply).is_none());
++    }
++}
